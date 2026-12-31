@@ -169,10 +169,16 @@ def shape_to_refined_part(shp):
 
 
 def mesh_to_refined_solid(mesh_obj, tolerance=0.05):
-    mesh = mesh_obj.Mesh
-    mesh.removeDuplicatedFacets()
-    mesh.removeDegeneratedFacets()
-    mesh.fixIndices()
+    src_mesh = mesh_obj.Mesh
+    mesh = src_mesh.copy() if hasattr(src_mesh, "copy") else Mesh.Mesh(src_mesh)
+
+    for method_name in ("removeDuplicatedFacets", "removeDegeneratedFacets", "fixIndices"):
+        method = getattr(mesh, method_name, None)
+        if callable(method):
+            try:
+                method()
+            except Exception:
+                pass
 
     shape = Part.Shape()
     shape.makeShapeFromMesh(mesh.Topology, tolerance)

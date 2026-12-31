@@ -1,0 +1,194 @@
+import os
+import types
+import shutil
+import tempfile
+import importlib
+import FreeCAD as App
+import FreeCADGui as Gui
+import Import
+
+
+MACRO_DIR = os.path.dirname(os.path.abspath(__file__))
+WORKER_MACRO_PATH = os.path.join(MACRO_DIR, "OpenSCADtoSTEP.FCMacro")
+
+
+def _get_qt_widgets():
+    for mod_name in ("PySide6.QtWidgets", "PySide2.QtWidgets"):
+        try:
+            return importlib.import_module(mod_name)
+        except ImportError:
+            continue
+    raise RuntimeError("No se encontró PySide6.QtWidgets ni PySide2.QtWidgets en el entorno de FreeCAD.")
+
+
+def load_worker_macro():
+    if not os.path.isfile(WORKER_MACRO_PATH):
+        raise FileNotFoundError(f"No se encontró la macro base: {WORKER_MACRO_PATH}")
+
+    with open(WORKER_MACRO_PATH, "r", encoding="utf-8") as fh:
+        source = fh.read()
+
+    stripped = source.rstrip()
+    if stripped.endswith("run()"):
+        source = stripped[:-5]
+
+    module = types.ModuleType("openscad_to_step_worker")
+    module.__file__ = WORKER_MACRO_PATH
+    code = compile(source, WORKER_MACRO_PATH, "exec")
+    exec(code, module.__dict__)
+    return module
+
+
+def pick_folder(title, start_dir=""):
+    QtWidgets = _get_qt_widgets()
+    return QtWidgets.QFileDialog.getExistingDirectory(
+        Gui.getMainWindow(),
+        title,
+        start_dir,
+        QtWidgets.QFileDialog.ShowDirsOnly | QtWidgets.QFileDialog.DontResolveSymlinks,
+    )
+
+
+def find_scad_files(root_dir):
+    found = []
+    for current_root, dirs, files in os.walk(root_dir):
+        dirs.sort()
+        files.sort()
+        for fname in files:
+            ext = os.path.splitext(fname)[1].lower()
+            if ext in (".scad", ".csg"):
+                found.append(os.path.join(current_root, fname))
+    return found
+
+
+def convert_one_file(worker, scad_path, step_path, save_fcstd=True):
+    step_base = os.path.splitext(os.path.basename(step_path))[0]
+    out_dir = os.path.dirname(step_path)
+    os.makedirs(out_dir, exist_ok=True)
+
+    project_path = os.path.join(out_dir, f"{step_base}.FCStd")
+    project_doc = App.newDocument(f"Batch_{step_base}")
+    extra_doc = None
+    tmp_dir = tempfile.mkdtemp(prefix="fc_batch_scad_")
+
+    try:
+        extra_doc = worker.import_scad_or_csg(scad_path, project_doc, tmp_dir)
+        source_doc = extra_doc if extra_doc is not None else project_doc
+        source_doc.recompute()
+
+        shapes, meshes = worker.collect_shapes_from_doc(source_doc)
+        final_parts = []
+
+        for shp in shapes:
+            part = worker.shape_to_refined_part(shp)
+            if part is not None and not part.isNull():
+                final_parts.append(part)
+
+        for m_obj in meshes:
+            solid = worker.mesh_to_refined_solid(m_obj, tolerance=0.05)
+            if solid is not None and not solid.isNull():
+                final_parts.append(solid)
+
+        if not final_parts:
+            return False, "No se generó ninguna forma válida (todo nulo o vacío)"
+
+        Part = worker.Part
+        compound = final_parts[0] if len(final_parts) == 1 else Part.makeCompound(final_parts)
+
+        if extra_doc is not None:
+            src_group = project_doc.addObject("App::DocumentObjectGroup", "Imported_SCAD")
+            for idx, part in enumerate(final_parts, start=1):
+                piece = project_doc.addObject("Part::Feature", f"Part_{idx}")
+                piece.Shape = part
+                src_group.addObject(piece)
+
+        out_obj = project_doc.addObject("Part::Feature", f"StepReady_{step_base}")
+        out_obj.Shape = compound
+        project_doc.recompute()
+
+        if save_fcstd:
+            project_doc.saveAs(project_path)
+
+        Import.export([out_obj], step_path)
+        return True, step_path
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if extra_doc is not None:
+            try:
+                App.closeDocument(extra_doc.Name)
+            except Exception:
+                pass
+        try:
+            App.closeDocument(project_doc.Name)
+        except Exception:
+            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def log_batch_summary(total, ok_count, errors, output_dir):
+    sep = "=" * 60
+    App.Console.PrintMessage(f"\n{sep}\n")
+    App.Console.PrintMessage(f"[BATCH LOG] Entrada/Salida: {output_dir}\n")
+    App.Console.PrintMessage(f"[BATCH LOG] Completados: {ok_count}/{total} | Fallidos: {len(errors)}\n")
+
+    if errors:
+        App.Console.PrintError("[BATCH LOG] Detalle de errores:\n")
+        for item in errors:
+            App.Console.PrintError(f"  - {item}\n")
+    else:
+        App.Console.PrintMessage("[BATCH LOG] Sin errores.\n")
+
+    App.Console.PrintMessage(f"{sep}\n")
+
+
+def run_batch(save_fcstd=True):
+    QtWidgets = _get_qt_widgets()
+    worker = load_worker_macro()
+
+    input_dir = pick_folder("Seleccionar carpeta de ficheros OpenSCAD")
+    if not input_dir:
+        return
+
+    output_dir = pick_folder("Seleccionar carpeta de salida para STEP/FCStd", input_dir)
+    if not output_dir:
+        return
+
+    files = find_scad_files(input_dir)
+    if not files:
+        msg = "No se encontraron ficheros .scad ni .csg en la carpeta ni en sus subcarpetas."
+        App.Console.PrintWarning(f"[BATCH LOG] {msg}\n")
+        QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Sin resultados", msg)
+        return
+
+    ok_count = 0
+    errors = []
+
+    App.Console.PrintMessage(f"[BATCH LOG] Iniciando conversión de {len(files)} ficheros desde: {input_dir}\n")
+
+    for idx, scad_path in enumerate(files, start=1):
+        rel_path = os.path.relpath(scad_path, input_dir)
+        rel_no_ext = os.path.splitext(rel_path)[0]
+        step_path = os.path.join(output_dir, f"{rel_no_ext}.step")
+
+        App.Console.PrintMessage(f"[{idx}/{len(files)}] Convirtiendo: {rel_path}\n")
+        ok, info = convert_one_file(worker, scad_path, step_path, save_fcstd=save_fcstd)
+        if ok:
+            ok_count += 1
+            App.Console.PrintMessage(f"  OK -> {info}\n")
+        else:
+            errors.append(f"{rel_path}: {info}")
+            App.Console.PrintWarning(f"  ERROR en {rel_path}: {info}\n")
+
+    log_batch_summary(len(files), ok_count, errors, output_dir)
+
+    summary = f"Completado: {ok_count}/{len(files)} ficheros convertidos."
+    if errors:
+        summary += "\n\nErrores:\n" + "\n".join(errors[:15])
+        if len(errors) > 15:
+            summary += f"\n... y {len(errors) - 15} más (revisa la consola de informe)."
+
+    QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Conversión por lotes", summary)
+
+
+run_batch(save_fcstd=True)
