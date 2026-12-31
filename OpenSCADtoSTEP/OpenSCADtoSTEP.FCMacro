@@ -9,6 +9,10 @@ import Part
 import Mesh
 import Import
 
+# True: fusiona sólidos superpuestos/tocantes en un B-Rep limpio para STEP.
+# False: solo repara y agrupa sin hacer unión booleana.
+FUSE_OVERLAPPING = True
+
 
 def _get_qt_widgets():
     for mod_name in ("PySide6.QtWidgets", "PySide2.QtWidgets"):
@@ -139,40 +143,76 @@ def collect_shapes_from_doc(doc):
     return shapes, meshes
 
 
-def shape_to_refined_part(shp):
+def repair_shape(shp):
     if shp is None or shp.isNull():
         return None
 
+    work = shp.copy()
     try:
-        if shp.ShapeType == "Compound":
-            sub_solids = []
-            for sub in shp.Solids:
-                if not sub.isNull():
-                    ref = sub.removeSplitter()
-                    sub_solids.append(ref if not ref.isNull() else sub)
-            if sub_solids:
-                return sub_solids[0] if len(sub_solids) == 1 else Part.makeCompound(sub_solids)
-
-        if shp.ShapeType in ("Shell", "Face"):
-            try:
-                solid = Part.makeSolid(shp)
-                if not solid.isNull():
-                    ref = solid.removeSplitter()
-                    return ref if not ref.isNull() else solid
-            except Exception:
-                pass
-
-        ref = shp.removeSplitter()
-        return ref if not ref.isNull() else shp
+        work.fixShape()
     except Exception:
-        return shp
+        pass
+
+    try:
+        refined = work.removeSplitter()
+        if refined is not None and not refined.isNull():
+            work = refined
+    except Exception:
+        pass
+
+    try:
+        work.fixShape()
+    except Exception:
+        pass
+
+    return work if not work.isNull() else None
+
+
+def extract_solids_or_parts(shp):
+    repaired = repair_shape(shp)
+    if repaired is None:
+        return []
+
+    if repaired.ShapeType == "Compound":
+        solids = [repair_shape(s) for s in repaired.Solids if not s.isNull()]
+        solids = [s for s in solids if s is not None]
+        if solids:
+            return solids
+
+        shells = []
+        for sh in repaired.Shells:
+            try:
+                solid = Part.makeSolid(sh)
+                solid = repair_shape(solid)
+                if solid is not None:
+                    shells.append(solid)
+            except Exception:
+                shells.append(sh)
+        return shells if shells else [repaired]
+
+    if repaired.ShapeType in ("Shell", "Face"):
+        try:
+            solid = Part.makeSolid(repaired)
+            solid = repair_shape(solid)
+            if solid is not None and not solid.isNull():
+                return [solid]
+        except Exception:
+            pass
+
+    return [repaired]
 
 
 def mesh_to_refined_solid(mesh_obj, tolerance=0.05):
     src_mesh = mesh_obj.Mesh
     mesh = src_mesh.copy() if hasattr(src_mesh, "copy") else Mesh.Mesh(src_mesh)
 
-    for method_name in ("removeDuplicatedFacets", "removeDegeneratedFacets", "fixIndices"):
+    for method_name in (
+        "removeDuplicatedFacets",
+        "removeDegeneratedFacets",
+        "removeDuplicatedPoints",
+        "fixIndices",
+        "harmonizeNormals",
+    ):
         method = getattr(mesh, method_name, None)
         if callable(method):
             try:
@@ -182,24 +222,119 @@ def mesh_to_refined_solid(mesh_obj, tolerance=0.05):
 
     shape = Part.Shape()
     shape.makeShapeFromMesh(mesh.Topology, tolerance)
-    shape.sewShape()
+
+    try:
+        shape.sewShape()
+    except Exception:
+        pass
 
     try:
         solid = Part.makeSolid(shape)
     except Exception:
         solid = shape
 
-    if solid.isNull():
+    if solid is None or solid.isNull():
         return None
 
-    refined = solid.removeSplitter()
-    return refined if not refined.isNull() else solid
+    return repair_shape(solid)
+
+
+def _fuse_pair_safe(a, b):
+    # Intento estándar
+    try:
+        fused = a.fuse(b)
+        fused = repair_shape(fused)
+        if fused is not None and fused.isValid():
+            return fused
+    except Exception:
+        pass
+
+    # Reintento con fuzzy tolerance para caras coplanares o tangentes
+    for tol in (1e-4, 1e-3, 1e-2):
+        try:
+            fused = a.fuse(b, tol)
+            fused = repair_shape(fused)
+            if fused is not None and fused.isValid():
+                return fused
+        except Exception:
+            continue
+
+    return None
+
+
+def unify_parts(parts, fuse_overlapping=True):
+    if not parts:
+        return None, []
+    if len(parts) == 1:
+        single = repair_shape(parts[0]) or parts[0]
+        return single, [single]
+
+    if not fuse_overlapping:
+        comp = Part.makeCompound(parts)
+        return repair_shape(comp) or comp, parts
+
+    solids = []
+    non_solids = []
+    for p in parts:
+        if p.ShapeType == "Solid" and p.isValid():
+            solids.append(p)
+        else:
+            # Si es compuesto con sólidos válidos, sepáralos
+            if p.ShapeType == "Compound" and p.Solids:
+                for s in p.Solids:
+                    if s.isValid():
+                        solids.append(s)
+                    else:
+                        non_solids.append(s)
+            else:
+                non_solids.append(p)
+
+    fused_result = None
+    unfused = list(non_solids)
+
+    if solids:
+        # 1) Intento rápido con multiFuse
+        try:
+            candidate = solids[0].multiFuse(solids[1:])
+            candidate = repair_shape(candidate)
+            if candidate is not None and candidate.isValid():
+                fused_result = candidate
+        except Exception:
+            fused_result = None
+
+        # 2) Fallback incremental por pares si multiFuse falla
+        if fused_result is None:
+            acc = solids[0]
+            for s in solids[1:]:
+                merged = _fuse_pair_safe(acc, s)
+                if merged is not None:
+                    acc = merged
+                else:
+                    unfused.append(s)
+            fused_result = acc
+
+    if fused_result is not None and unfused:
+        final_shape = Part.makeCompound([fused_result] + unfused)
+        final_shape = repair_shape(final_shape) or final_shape
+        return final_shape, [fused_result] + unfused
+
+    if fused_result is not None:
+        out_parts = list(fused_result.Solids) if fused_result.ShapeType == "Compound" and fused_result.Solids else [fused_result]
+        return fused_result, out_parts
+
+    comp = Part.makeCompound(unfused)
+    return repair_shape(comp) or comp, unfused
 
 
 def fit_view_safe(doc):
-    gui_doc = Gui.getDocument(doc.Name)
-    if gui_doc and gui_doc.ActiveView and hasattr(gui_doc.ActiveView, "fitAll"):
-        gui_doc.ActiveView.fitAll()
+    try:
+        if doc.Name not in App.listDocuments():
+            return
+        gui_doc = Gui.getDocument(doc.Name)
+        if gui_doc and gui_doc.ActiveView and hasattr(gui_doc.ActiveView, "fitAll"):
+            gui_doc.ActiveView.fitAll()
+    except Exception:
+        pass
 
 
 def run():
@@ -228,27 +363,27 @@ def run():
         source_doc.recompute()
 
         shapes, meshes = collect_shapes_from_doc(source_doc)
-        final_parts = []
+        raw_parts = []
 
         for shp in shapes:
-            part = shape_to_refined_part(shp)
-            if part is not None and not part.isNull():
-                final_parts.append(part)
+            raw_parts.extend(extract_solids_or_parts(shp))
 
         for m_obj in meshes:
             solid = mesh_to_refined_solid(m_obj, tolerance=0.05)
             if solid is not None and not solid.isNull():
-                final_parts.append(solid)
+                raw_parts.extend(extract_solids_or_parts(solid))
 
-        if not final_parts:
+        if not raw_parts:
             App.Console.PrintError(
                 "No se pudo generar ninguna forma válida (todo resultó nulo o vacío).\n"
             )
             return
 
-        compound = final_parts[0] if len(final_parts) == 1 else Part.makeCompound(final_parts)
+        unified_shape, final_parts = unify_parts(raw_parts, fuse_overlapping=FUSE_OVERLAPPING)
+        if unified_shape is None or unified_shape.isNull():
+            App.Console.PrintError("No se pudo consolidar la geometría final.\n")
+            return
 
-        # Deja todo consolidado dentro del mismo documento de proyecto
         if extra_doc is not None:
             src_group = project_doc.addObject("App::DocumentObjectGroup", "Imported_SCAD")
             for idx, part in enumerate(final_parts, start=1):
@@ -257,16 +392,16 @@ def run():
                 src_group.addObject(piece)
 
         out_obj = project_doc.addObject("Part::Feature", f"StepReady_{step_base}")
-        out_obj.Shape = compound
+        out_obj.Shape = unified_shape
         project_doc.recompute()
 
-        # Guarda el proyecto único (.FCStd) y exporta el .step
         project_doc.saveAs(project_path)
         Import.export([out_obj], step_path)
 
         App.setActiveDocument(project_doc.Name)
         App.Console.PrintMessage(
-            f"Proyecto guardado en {project_path} y STEP exportado en {step_path}\n"
+            f"Valid={unified_shape.isValid()} | Sólidos={len(unified_shape.Solids)} | "
+            f"Proyecto: {project_path} | STEP: {step_path}\n"
         )
     finally:
         if extra_doc is not None:

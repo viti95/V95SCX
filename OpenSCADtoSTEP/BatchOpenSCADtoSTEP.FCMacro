@@ -61,7 +61,17 @@ def find_scad_files(root_dir):
     return found
 
 
-def convert_one_file(worker, scad_path, step_path, save_fcstd=True):
+def close_all_documents():
+    # Copia la lista porque App.closeDocument muta la colección interna
+    doc_names = list(App.listDocuments().keys())
+    for name in doc_names:
+        try:
+            App.closeDocument(name)
+        except Exception as exc:
+            App.Console.PrintWarning(f"[BATCH LOG] No se pudo cerrar '{name}': {exc}\n")
+
+
+def convert_one_file(worker, scad_path, step_path, save_fcstd=True, fuse_overlapping=True):
     step_base = os.path.splitext(os.path.basename(step_path))[0]
     out_dir = os.path.dirname(step_path)
     os.makedirs(out_dir, exist_ok=True)
@@ -77,23 +87,42 @@ def convert_one_file(worker, scad_path, step_path, save_fcstd=True):
         source_doc.recompute()
 
         shapes, meshes = worker.collect_shapes_from_doc(source_doc)
-        final_parts = []
+        raw_parts = []
+
+        extract_fn = getattr(worker, "extract_solids_or_parts", None)
+        legacy_fn = getattr(worker, "shape_to_refined_part", None)
 
         for shp in shapes:
-            part = worker.shape_to_refined_part(shp)
-            if part is not None and not part.isNull():
-                final_parts.append(part)
+            if callable(extract_fn):
+                raw_parts.extend(extract_fn(shp))
+            elif callable(legacy_fn):
+                part = legacy_fn(shp)
+                if part is not None and not part.isNull():
+                    raw_parts.append(part)
+            elif shp is not None and not shp.isNull():
+                raw_parts.append(shp)
 
         for m_obj in meshes:
             solid = worker.mesh_to_refined_solid(m_obj, tolerance=0.05)
             if solid is not None and not solid.isNull():
-                final_parts.append(solid)
+                if callable(extract_fn):
+                    raw_parts.extend(extract_fn(solid))
+                else:
+                    raw_parts.append(solid)
 
-        if not final_parts:
+        if not raw_parts:
             return False, "No se generó ninguna forma válida (todo nulo o vacío)"
 
         Part = worker.Part
-        compound = final_parts[0] if len(final_parts) == 1 else Part.makeCompound(final_parts)
+        unify_fn = getattr(worker, "unify_parts", None)
+        if callable(unify_fn):
+            unified_shape, final_parts = unify_fn(raw_parts, fuse_overlapping=fuse_overlapping)
+        else:
+            final_parts = raw_parts
+            unified_shape = final_parts[0] if len(final_parts) == 1 else Part.makeCompound(final_parts)
+
+        if unified_shape is None or unified_shape.isNull():
+            return False, "No se pudo consolidar la geometría final"
 
         if extra_doc is not None:
             src_group = project_doc.addObject("App::DocumentObjectGroup", "Imported_SCAD")
@@ -103,7 +132,7 @@ def convert_one_file(worker, scad_path, step_path, save_fcstd=True):
                 src_group.addObject(piece)
 
         out_obj = project_doc.addObject("Part::Feature", f"StepReady_{step_base}")
-        out_obj.Shape = compound
+        out_obj.Shape = unified_shape
         project_doc.recompute()
 
         if save_fcstd:
@@ -166,21 +195,30 @@ def run_batch(save_fcstd=True):
 
     App.Console.PrintMessage(f"[BATCH LOG] Iniciando conversión de {len(files)} ficheros desde: {input_dir}\n")
 
-    for idx, scad_path in enumerate(files, start=1):
-        rel_path = os.path.relpath(scad_path, input_dir)
-        rel_no_ext = os.path.splitext(rel_path)[0]
-        step_path = os.path.join(output_dir, f"{rel_no_ext}.step")
+    try:
+        for idx, scad_path in enumerate(files, start=1):
+            rel_path = os.path.relpath(scad_path, input_dir)
+            rel_no_ext = os.path.splitext(rel_path)[0]
+            step_path = os.path.join(output_dir, f"{rel_no_ext}.step")
 
-        App.Console.PrintMessage(f"[{idx}/{len(files)}] Convirtiendo: {rel_path}\n")
-        ok, info = convert_one_file(worker, scad_path, step_path, save_fcstd=save_fcstd)
-        if ok:
-            ok_count += 1
-            App.Console.PrintMessage(f"  OK -> {info}\n")
-        else:
-            errors.append(f"{rel_path}: {info}")
-            App.Console.PrintWarning(f"  ERROR en {rel_path}: {info}\n")
-
-    log_batch_summary(len(files), ok_count, errors, output_dir)
+            App.Console.PrintMessage(f"[{idx}/{len(files)}] Convirtiendo: {rel_path}\n")
+            fuse_flag = getattr(worker, "FUSE_OVERLAPPING", True)
+            ok, info = convert_one_file(
+                worker,
+                scad_path,
+                step_path,
+                save_fcstd=save_fcstd,
+                fuse_overlapping=fuse_flag,
+            )
+            if ok:
+                ok_count += 1
+                App.Console.PrintMessage(f"  OK -> {info}\n")
+            else:
+                errors.append(f"{rel_path}: {info}")
+                App.Console.PrintWarning(f"  ERROR en {rel_path}: {info}\n")
+    finally:
+        close_all_documents()
+        log_batch_summary(len(files), ok_count, errors, output_dir)
 
     summary = f"Completado: {ok_count}/{len(files)} ficheros convertidos."
     if errors:
