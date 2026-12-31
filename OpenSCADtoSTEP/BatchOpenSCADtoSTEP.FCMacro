@@ -1,232 +1,98 @@
-import os
-import types
-import shutil
-import tempfile
-import importlib
-import FreeCAD as App
-import FreeCADGui as Gui
-import Import
+import os, types, shutil, tempfile, importlib
+import FreeCAD as App, FreeCADGui as Gui, Import
+
+WORKER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "OpenSCADtoSTEP.FCMacro")
 
 
-MACRO_DIR = os.path.dirname(os.path.abspath(__file__))
-WORKER_MACRO_PATH = os.path.join(MACRO_DIR, "OpenSCADtoSTEP.FCMacro")
-
-
-def _get_qt_widgets():
-    for mod_name in ("PySide6.QtWidgets", "PySide2.QtWidgets"):
+def qt_widgets():
+    for m in ("PySide6.QtWidgets", "PySide2.QtWidgets"):
         try:
-            return importlib.import_module(mod_name)
+            return importlib.import_module(m)
         except ImportError:
-            continue
-    raise RuntimeError("No se encontró PySide6.QtWidgets ni PySide2.QtWidgets en el entorno de FreeCAD.")
+            pass
+    raise RuntimeError("Falta PySide6/PySide2 QtWidgets")
 
 
-def load_worker_macro():
-    if not os.path.isfile(WORKER_MACRO_PATH):
-        raise FileNotFoundError(f"No se encontró la macro base: {WORKER_MACRO_PATH}")
-
-    with open(WORKER_MACRO_PATH, "r", encoding="utf-8") as fh:
-        source = fh.read()
-
-    stripped = source.rstrip()
-    if stripped.endswith("run()"):
-        source = stripped[:-5]
-
-    module = types.ModuleType("openscad_to_step_worker")
-    module.__file__ = WORKER_MACRO_PATH
-    code = compile(source, WORKER_MACRO_PATH, "exec")
-    exec(code, module.__dict__)
-    return module
+def load_worker():
+    src = open(WORKER_PATH, encoding="utf-8").read().rstrip()
+    if src.endswith("run()"):
+        src = src[:-5]
+    mod = types.ModuleType("openscad_to_step_worker")
+    exec(compile(src, WORKER_PATH, "exec"), mod.__dict__)
+    return mod
 
 
-def pick_folder(title, start_dir=""):
-    QtWidgets = _get_qt_widgets()
-    return QtWidgets.QFileDialog.getExistingDirectory(
-        Gui.getMainWindow(),
-        title,
-        start_dir,
-        QtWidgets.QFileDialog.ShowDirsOnly | QtWidgets.QFileDialog.DontResolveSymlinks,
-    )
-
-
-def find_scad_files(root_dir):
-    found = []
-    for current_root, dirs, files in os.walk(root_dir):
-        dirs.sort()
-        files.sort()
-        for fname in files:
-            ext = os.path.splitext(fname)[1].lower()
-            if ext in (".scad", ".csg"):
-                found.append(os.path.join(current_root, fname))
-    return found
-
-
-def close_all_documents():
-    # Copia la lista porque App.closeDocument muta la colección interna
-    doc_names = list(App.listDocuments().keys())
-    for name in doc_names:
-        try:
-            App.closeDocument(name)
-        except Exception as exc:
-            App.Console.PrintWarning(f"[BATCH LOG] No se pudo cerrar '{name}': {exc}\n")
-
-
-def convert_one_file(worker, scad_path, step_path, save_fcstd=True, fuse_overlapping=True):
-    step_base = os.path.splitext(os.path.basename(step_path))[0]
-    out_dir = os.path.dirname(step_path)
-    os.makedirs(out_dir, exist_ok=True)
-
-    project_path = os.path.join(out_dir, f"{step_base}.FCStd")
-    project_doc = App.newDocument(f"Batch_{step_base}")
-    extra_doc = None
-    tmp_dir = tempfile.mkdtemp(prefix="fc_batch_scad_")
-
+def convert_one(worker, scad_path, step_path, fuse=True):
+    os.makedirs(os.path.dirname(step_path), exist_ok=True)
+    base = os.path.splitext(os.path.basename(step_path))[0]
+    doc = App.newDocument(f"B_{base}")
+    extra = None
+    tmp = tempfile.mkdtemp(prefix="fc_batch_")
     try:
-        extra_doc = worker.import_scad_or_csg(scad_path, project_doc, tmp_dir)
-        source_doc = extra_doc if extra_doc is not None else project_doc
-        source_doc.recompute()
-
-        shapes, meshes = worker.collect_shapes_from_doc(source_doc)
-        raw_parts = []
-
-        extract_fn = getattr(worker, "extract_solids_or_parts", None)
-        legacy_fn = getattr(worker, "shape_to_refined_part", None)
-
-        for shp in shapes:
-            if callable(extract_fn):
-                raw_parts.extend(extract_fn(shp))
-            elif callable(legacy_fn):
-                part = legacy_fn(shp)
-                if part is not None and not part.isNull():
-                    raw_parts.append(part)
-            elif shp is not None and not shp.isNull():
-                raw_parts.append(shp)
-
-        for m_obj in meshes:
-            solid = worker.mesh_to_refined_solid(m_obj, tolerance=0.05)
-            if solid is not None and not solid.isNull():
-                if callable(extract_fn):
-                    raw_parts.extend(extract_fn(solid))
-                else:
-                    raw_parts.append(solid)
-
-        if not raw_parts:
-            return False, "No se generó ninguna forma válida (todo nulo o vacío)"
-
-        Part = worker.Part
-        unify_fn = getattr(worker, "unify_parts", None)
-        if callable(unify_fn):
-            unified_shape, final_parts = unify_fn(raw_parts, fuse_overlapping=fuse_overlapping)
-        else:
-            final_parts = raw_parts
-            unified_shape = final_parts[0] if len(final_parts) == 1 else Part.makeCompound(final_parts)
-
-        if unified_shape is None or unified_shape.isNull():
-            return False, "No se pudo consolidar la geometría final"
-
-        if extra_doc is not None:
-            src_group = project_doc.addObject("App::DocumentObjectGroup", "Imported_SCAD")
-            for idx, part in enumerate(final_parts, start=1):
-                piece = project_doc.addObject("Part::Feature", f"Part_{idx}")
-                piece.Shape = part
-                src_group.addObject(piece)
-
-        out_obj = project_doc.addObject("Part::Feature", f"StepReady_{step_base}")
-        out_obj.Shape = unified_shape
-        project_doc.recompute()
-
-        if save_fcstd:
-            project_doc.saveAs(project_path)
-
-        Import.export([out_obj], step_path)
-        return True, step_path
-    except Exception as exc:
-        return False, str(exc)
+        extra = worker.import_scad_or_csg(scad_path, doc, tmp)
+        src_doc = extra or doc
+        src_doc.recompute()
+        shapes, meshes = worker.collect_shapes_from_doc(src_doc)
+        parts = []
+        for s in shapes:
+            parts.extend(worker.extract_solids_or_parts(s))
+        for m in meshes:
+            sol = worker.mesh_to_refined_solid(m)
+            if sol and not sol.isNull():
+                parts.extend(worker.extract_solids_or_parts(sol))
+        shape, _ = worker.unify_parts(parts, fuse_overlapping=fuse)
+        out = doc.addObject("Part::Feature", f"StepReady_{base}")
+        out.Shape = shape
+        doc.recompute()
+        doc.saveAs(os.path.splitext(step_path)[0] + ".FCStd")
+        Import.export([out], step_path)
     finally:
-        if extra_doc is not None:
+        for d in (extra, doc):
+            if d:
+                try:
+                    App.closeDocument(d.Name)
+                except Exception:
+                    pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_batch():
+    QtW = qt_widgets()
+    win = Gui.getMainWindow()
+    in_dir = QtW.QFileDialog.getExistingDirectory(win, "Carpeta OpenSCAD")
+    if not in_dir:
+        return
+    out_dir = QtW.QFileDialog.getExistingDirectory(win, "Carpeta salida", in_dir)
+    if not out_dir:
+        return
+
+    worker = load_worker()
+    fuse = getattr(worker, "FUSE_OVERLAPPING", True)
+    files = [
+        os.path.join(r, f)
+        for r, _, fs in os.walk(in_dir)
+        for f in sorted(fs)
+        if os.path.splitext(f)[1].lower() in (".scad", ".csg")
+    ]
+    ok = errs = 0
+    try:
+        for scad in files:
+            rel = os.path.splitext(os.path.relpath(scad, in_dir))[0]
+            step = os.path.join(out_dir, rel + ".step")
             try:
-                App.closeDocument(extra_doc.Name)
+                convert_one(worker, scad, step, fuse=fuse)
+                ok += 1
+                App.Console.PrintMessage(f"OK: {rel}\n")
+            except Exception as e:
+                errs += 1
+                App.Console.PrintError(f"ERR {rel}: {e}\n")
+    finally:
+        for name in list(App.listDocuments().keys()):
+            try:
+                App.closeDocument(name)
             except Exception:
                 pass
-        try:
-            App.closeDocument(project_doc.Name)
-        except Exception:
-            pass
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    QtW.QMessageBox.information(win, "Batch", f"OK: {ok}/{len(files)} | Errores: {errs}")
 
 
-def log_batch_summary(total, ok_count, errors, output_dir):
-    sep = "=" * 60
-    App.Console.PrintMessage(f"\n{sep}\n")
-    App.Console.PrintMessage(f"[BATCH LOG] Entrada/Salida: {output_dir}\n")
-    App.Console.PrintMessage(f"[BATCH LOG] Completados: {ok_count}/{total} | Fallidos: {len(errors)}\n")
-
-    if errors:
-        App.Console.PrintError("[BATCH LOG] Detalle de errores:\n")
-        for item in errors:
-            App.Console.PrintError(f"  - {item}\n")
-    else:
-        App.Console.PrintMessage("[BATCH LOG] Sin errores.\n")
-
-    App.Console.PrintMessage(f"{sep}\n")
-
-
-def run_batch(save_fcstd=True):
-    QtWidgets = _get_qt_widgets()
-    worker = load_worker_macro()
-
-    input_dir = pick_folder("Seleccionar carpeta de ficheros OpenSCAD")
-    if not input_dir:
-        return
-
-    output_dir = pick_folder("Seleccionar carpeta de salida para STEP/FCStd", input_dir)
-    if not output_dir:
-        return
-
-    files = find_scad_files(input_dir)
-    if not files:
-        msg = "No se encontraron ficheros .scad ni .csg en la carpeta ni en sus subcarpetas."
-        App.Console.PrintWarning(f"[BATCH LOG] {msg}\n")
-        QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Sin resultados", msg)
-        return
-
-    ok_count = 0
-    errors = []
-
-    App.Console.PrintMessage(f"[BATCH LOG] Iniciando conversión de {len(files)} ficheros desde: {input_dir}\n")
-
-    try:
-        for idx, scad_path in enumerate(files, start=1):
-            rel_path = os.path.relpath(scad_path, input_dir)
-            rel_no_ext = os.path.splitext(rel_path)[0]
-            step_path = os.path.join(output_dir, f"{rel_no_ext}.step")
-
-            App.Console.PrintMessage(f"[{idx}/{len(files)}] Convirtiendo: {rel_path}\n")
-            fuse_flag = getattr(worker, "FUSE_OVERLAPPING", True)
-            ok, info = convert_one_file(
-                worker,
-                scad_path,
-                step_path,
-                save_fcstd=save_fcstd,
-                fuse_overlapping=fuse_flag,
-            )
-            if ok:
-                ok_count += 1
-                App.Console.PrintMessage(f"  OK -> {info}\n")
-            else:
-                errors.append(f"{rel_path}: {info}")
-                App.Console.PrintWarning(f"  ERROR en {rel_path}: {info}\n")
-    finally:
-        close_all_documents()
-        log_batch_summary(len(files), ok_count, errors, output_dir)
-
-    summary = f"Completado: {ok_count}/{len(files)} ficheros convertidos."
-    if errors:
-        summary += "\n\nErrores:\n" + "\n".join(errors[:15])
-        if len(errors) > 15:
-            summary += f"\n... y {len(errors) - 15} más (revisa la consola de informe)."
-
-    QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Conversión por lotes", summary)
-
-
-run_batch(save_fcstd=True)
+run_batch()

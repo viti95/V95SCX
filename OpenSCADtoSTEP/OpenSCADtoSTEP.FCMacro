@@ -59,6 +59,24 @@ def find_openscad_binary():
     return None
 
 
+def _export_fallback_stl(openscad_bin, input_path, target_doc, tmp_dir, reason=""):
+    stl_path = os.path.join(tmp_dir, "fallback.stl")
+    proc_stl = subprocess.run(
+        [openscad_bin, "-o", stl_path, input_path],
+        capture_output=True,
+        text=True,
+    )
+    if proc_stl.returncode != 0 or not os.path.isfile(stl_path):
+        raise RuntimeError(
+            f"OpenSCAD no pudo exportar el archivo.\n{reason}\nSTL err: {proc_stl.stderr}"
+        )
+    App.Console.PrintWarning(
+        f"[SCAD->STEP] Fallback STL usado para '{os.path.basename(input_path)}' ({reason}).\n"
+    )
+    Mesh.insert(stl_path, target_doc.Name)
+    return None
+
+
 def import_scad_or_csg(input_path, target_doc, tmp_dir):
     ext = os.path.splitext(input_path)[1].lower()
     csg_path = input_path
@@ -76,18 +94,13 @@ def import_scad_or_csg(input_path, target_doc, tmp_dir):
             text=True,
         )
         if proc.returncode != 0 or not os.path.isfile(csg_path) or os.path.getsize(csg_path) == 0:
-            stl_path = os.path.join(tmp_dir, "fallback.stl")
-            proc_stl = subprocess.run(
-                [openscad_bin, "-o", stl_path, input_path],
-                capture_output=True,
-                text=True,
+            return _export_fallback_stl(
+                openscad_bin,
+                input_path,
+                target_doc,
+                tmp_dir,
+                reason=f"CSG err: {proc.stderr.strip()}",
             )
-            if proc_stl.returncode != 0 or not os.path.isfile(stl_path):
-                raise RuntimeError(
-                    f"OpenSCAD no pudo exportar el archivo.\nCSG err: {proc.stderr}\nSTL err: {proc_stl.stderr}"
-                )
-            Mesh.insert(stl_path, target_doc.Name)
-            return None
 
     try:
         import importCSG  # type: ignore
@@ -99,14 +112,17 @@ def import_scad_or_csg(input_path, target_doc, tmp_dir):
         if active is not None and active.Name != target_doc.Name and active.Name not in prev_docs:
             return active
         return None
-    except Exception:
+    except Exception as exc:
         openscad_bin = find_openscad_binary()
         if not openscad_bin:
             raise
-        stl_path = os.path.join(tmp_dir, "fallback.stl")
-        subprocess.run([openscad_bin, "-o", stl_path, input_path], check=True)
-        Mesh.insert(stl_path, target_doc.Name)
-        return None
+        return _export_fallback_stl(
+            openscad_bin,
+            input_path,
+            target_doc,
+            tmp_dir,
+            reason=f"importCSG err: {exc}",
+        )
 
 
 def _is_consumed_by_another_object(obj):
@@ -148,6 +164,12 @@ def repair_shape(shp):
         return None
 
     work = shp.copy()
+    was_valid = False
+    try:
+        was_valid = bool(work.isValid())
+    except Exception:
+        was_valid = False
+
     try:
         work.fixShape()
     except Exception:
@@ -156,7 +178,9 @@ def repair_shape(shp):
     try:
         refined = work.removeSplitter()
         if refined is not None and not refined.isNull():
-            work = refined
+            # Solo aceptar removeSplitter si mantiene validez o si el original ya era inválido
+            if refined.isValid() or not was_valid:
+                work = refined
     except Exception:
         pass
 
@@ -202,7 +226,7 @@ def extract_solids_or_parts(shp):
     return [repaired]
 
 
-def mesh_to_refined_solid(mesh_obj, tolerance=0.05):
+def mesh_to_refined_solid(mesh_obj, tolerance=None):
     src_mesh = mesh_obj.Mesh
     mesh = src_mesh.copy() if hasattr(src_mesh, "copy") else Mesh.Mesh(src_mesh)
 
@@ -220,6 +244,11 @@ def mesh_to_refined_solid(mesh_obj, tolerance=0.05):
             except Exception:
                 pass
 
+    if tolerance is None:
+        bbox = mesh.BoundBox
+        diag = bbox.DiagonalLength if bbox.isValid() else 10.0
+        tolerance = max(1e-4, min(0.02, diag * 5e-5))
+
     shape = Part.Shape()
     shape.makeShapeFromMesh(mesh.Topology, tolerance)
 
@@ -236,11 +265,15 @@ def mesh_to_refined_solid(mesh_obj, tolerance=0.05):
     if solid is None or solid.isNull():
         return None
 
-    return repair_shape(solid)
+    repaired = repair_shape(solid)
+    if repaired is not None and not repaired.isNull():
+        if solid.isValid() and not repaired.isValid():
+            return solid
+        return repaired
+    return solid
 
 
 def _fuse_pair_safe(a, b):
-    # Intento estándar
     try:
         fused = a.fuse(b)
         fused = repair_shape(fused)
@@ -249,7 +282,6 @@ def _fuse_pair_safe(a, b):
     except Exception:
         pass
 
-    # Reintento con fuzzy tolerance para caras coplanares o tangentes
     for tol in (1e-4, 1e-3, 1e-2):
         try:
             fused = a.fuse(b, tol)
@@ -260,6 +292,21 @@ def _fuse_pair_safe(a, b):
             continue
 
     return None
+
+
+def _has_overlapping_solids(shp):
+    solids = list(getattr(shp, "Solids", []))
+    if len(solids) <= 1:
+        return False
+    for i in range(len(solids)):
+        for j in range(i + 1, len(solids)):
+            try:
+                common = solids[i].common(solids[j])
+                if not common.isNull() and getattr(common, "Volume", 0.0) > 1e-6:
+                    return True
+            except Exception:
+                continue
+    return False
 
 
 def unify_parts(parts, fuse_overlapping=True):
@@ -278,31 +325,29 @@ def unify_parts(parts, fuse_overlapping=True):
     for p in parts:
         if p.ShapeType == "Solid" and p.isValid():
             solids.append(p)
+        elif p.ShapeType == "Compound" and p.Solids:
+            for s in p.Solids:
+                if s.isValid():
+                    solids.append(s)
+                else:
+                    non_solids.append(s)
         else:
-            # Si es compuesto con sólidos válidos, sepáralos
-            if p.ShapeType == "Compound" and p.Solids:
-                for s in p.Solids:
-                    if s.isValid():
-                        solids.append(s)
-                    else:
-                        non_solids.append(s)
-            else:
-                non_solids.append(p)
+            non_solids.append(p)
 
     fused_result = None
     unfused = list(non_solids)
 
     if solids:
-        # 1) Intento rápido con multiFuse
+        # 1) Intento rápido con multiFuse solo si no hay solapamientos graves o como primer ensayo
         try:
             candidate = solids[0].multiFuse(solids[1:])
             candidate = repair_shape(candidate)
-            if candidate is not None and candidate.isValid():
+            if candidate is not None and candidate.isValid() and not _has_overlapping_solids(candidate):
                 fused_result = candidate
         except Exception:
             fused_result = None
 
-        # 2) Fallback incremental por pares si multiFuse falla
+        # 2) Fallback incremental por pares con tolerancia fuzzy
         if fused_result is None:
             acc = solids[0]
             for s in solids[1:]:
@@ -314,6 +359,9 @@ def unify_parts(parts, fuse_overlapping=True):
             fused_result = acc
 
     if fused_result is not None and unfused:
+        App.Console.PrintWarning(
+            f"[SCAD->STEP] Quedaron {len(unfused)} piezas sin fusionar; se adjuntan en Compound.\n"
+        )
         final_shape = Part.makeCompound([fused_result] + unfused)
         final_shape = repair_shape(final_shape) or final_shape
         return final_shape, [fused_result] + unfused
@@ -369,7 +417,7 @@ def run():
             raw_parts.extend(extract_solids_or_parts(shp))
 
         for m_obj in meshes:
-            solid = mesh_to_refined_solid(m_obj, tolerance=0.05)
+            solid = mesh_to_refined_solid(m_obj, tolerance=None)
             if solid is not None and not solid.isNull():
                 raw_parts.extend(extract_solids_or_parts(solid))
 
@@ -401,6 +449,7 @@ def run():
         App.setActiveDocument(project_doc.Name)
         App.Console.PrintMessage(
             f"Valid={unified_shape.isValid()} | Sólidos={len(unified_shape.Solids)} | "
+            f"Overlaps={_has_overlapping_solids(unified_shape)} | "
             f"Proyecto: {project_path} | STEP: {step_path}\n"
         )
     finally:
