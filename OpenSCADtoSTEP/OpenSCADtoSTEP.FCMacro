@@ -1,0 +1,275 @@
+import os
+import shutil
+import tempfile
+import subprocess
+import importlib
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+import Mesh
+import Import
+
+
+def _get_qt_widgets():
+    for mod_name in ("PySide6.QtWidgets", "PySide2.QtWidgets"):
+        try:
+            return importlib.import_module(mod_name)
+        except ImportError:
+            continue
+    raise RuntimeError("No se encontró PySide6.QtWidgets ni PySide2.QtWidgets en el entorno de FreeCAD.")
+
+
+def pick_scad_file():
+    QtWidgets = _get_qt_widgets()
+    path, _ = QtWidgets.QFileDialog.getOpenFileName(
+        Gui.getMainWindow(),
+        "Seleccionar archivo OpenSCAD",
+        "",
+        "OpenSCAD (*.scad *.csg);;Todos los archivos (*)",
+    )
+    return path
+
+
+def pick_step_save_path(default_step):
+    QtWidgets = _get_qt_widgets()
+    step_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+        Gui.getMainWindow(),
+        "Guardar STEP (y proyecto .FCStd)",
+        default_step,
+        "STEP (*.step *.stp)",
+    )
+    return step_path
+
+
+def find_openscad_binary():
+    candidates = [
+        shutil.which("openscad"),
+        shutil.which("openscad-nightly"),
+        "/usr/bin/openscad",
+        "/usr/local/bin/openscad",
+        "/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def import_scad_or_csg(input_path, target_doc, tmp_dir):
+    ext = os.path.splitext(input_path)[1].lower()
+    csg_path = input_path
+
+    if ext == ".scad":
+        openscad_bin = find_openscad_binary()
+        if not openscad_bin:
+            raise RuntimeError(
+                "No se encontró el ejecutable de OpenSCAD en el sistema para convertir el .scad."
+            )
+        csg_path = os.path.join(tmp_dir, "converted.csg")
+        proc = subprocess.run(
+            [openscad_bin, "-o", csg_path, input_path],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0 or not os.path.isfile(csg_path) or os.path.getsize(csg_path) == 0:
+            stl_path = os.path.join(tmp_dir, "fallback.stl")
+            proc_stl = subprocess.run(
+                [openscad_bin, "-o", stl_path, input_path],
+                capture_output=True,
+                text=True,
+            )
+            if proc_stl.returncode != 0 or not os.path.isfile(stl_path):
+                raise RuntimeError(
+                    f"OpenSCAD no pudo exportar el archivo.\nCSG err: {proc.stderr}\nSTL err: {proc_stl.stderr}"
+                )
+            Mesh.insert(stl_path, target_doc.Name)
+            return None
+
+    try:
+        import importCSG  # type: ignore
+        prev_docs = {d.Name for d in App.listDocuments().values()}
+        App.setActiveDocument(target_doc.Name)
+        importCSG.open(csg_path)
+
+        active = App.ActiveDocument
+        if active is not None and active.Name != target_doc.Name and active.Name not in prev_docs:
+            return active
+        return None
+    except Exception:
+        openscad_bin = find_openscad_binary()
+        if not openscad_bin:
+            raise
+        stl_path = os.path.join(tmp_dir, "fallback.stl")
+        subprocess.run([openscad_bin, "-o", stl_path, input_path], check=True)
+        Mesh.insert(stl_path, target_doc.Name)
+        return None
+
+
+def _is_consumed_by_another_object(obj):
+    for parent in getattr(obj, "InList", []):
+        if parent.Name.startswith("StepReady_"):
+            continue
+        if hasattr(parent, "Shape") or parent.TypeId.startswith("Part::"):
+            return True
+    return False
+
+
+def collect_shapes_from_doc(doc):
+    shapes = []
+    meshes = []
+
+    root_objs = [
+        obj for obj in doc.Objects
+        if not obj.Name.startswith("StepReady_") and not _is_consumed_by_another_object(obj)
+    ]
+    candidates = root_objs if root_objs else [
+        obj for obj in doc.Objects if not obj.Name.startswith("StepReady_")
+    ]
+
+    for obj in candidates:
+        if obj.TypeId.startswith("Mesh::"):
+            if hasattr(obj, "Mesh") and obj.Mesh.CountFacets > 0:
+                meshes.append(obj)
+            continue
+
+        shp = getattr(obj, "Shape", None)
+        if shp is not None and not shp.isNull():
+            shapes.append(shp)
+
+    return shapes, meshes
+
+
+def shape_to_refined_part(shp):
+    if shp is None or shp.isNull():
+        return None
+
+    try:
+        if shp.ShapeType == "Compound":
+            sub_solids = []
+            for sub in shp.Solids:
+                if not sub.isNull():
+                    ref = sub.removeSplitter()
+                    sub_solids.append(ref if not ref.isNull() else sub)
+            if sub_solids:
+                return sub_solids[0] if len(sub_solids) == 1 else Part.makeCompound(sub_solids)
+
+        if shp.ShapeType in ("Shell", "Face"):
+            try:
+                solid = Part.makeSolid(shp)
+                if not solid.isNull():
+                    ref = solid.removeSplitter()
+                    return ref if not ref.isNull() else solid
+            except Exception:
+                pass
+
+        ref = shp.removeSplitter()
+        return ref if not ref.isNull() else shp
+    except Exception:
+        return shp
+
+
+def mesh_to_refined_solid(mesh_obj, tolerance=0.05):
+    mesh = mesh_obj.Mesh
+    mesh.removeDuplicatedFacets()
+    mesh.removeDegeneratedFacets()
+    mesh.fixIndices()
+
+    shape = Part.Shape()
+    shape.makeShapeFromMesh(mesh.Topology, tolerance)
+    shape.sewShape()
+
+    try:
+        solid = Part.makeSolid(shape)
+    except Exception:
+        solid = shape
+
+    if solid.isNull():
+        return None
+
+    refined = solid.removeSplitter()
+    return refined if not refined.isNull() else solid
+
+
+def fit_view_safe(doc):
+    gui_doc = Gui.getDocument(doc.Name)
+    if gui_doc and gui_doc.ActiveView and hasattr(gui_doc.ActiveView, "fitAll"):
+        gui_doc.ActiveView.fitAll()
+
+
+def run():
+    scad_path = pick_scad_file()
+    if not scad_path:
+        return
+
+    base_name = os.path.splitext(os.path.basename(scad_path))[0]
+    out_dir = os.path.dirname(scad_path)
+    default_step = os.path.join(out_dir, f"{base_name}.step")
+
+    step_path = pick_step_save_path(default_step)
+    if not step_path:
+        return
+
+    step_base = os.path.splitext(os.path.basename(step_path))[0]
+    project_path = os.path.join(os.path.dirname(step_path), f"{step_base}.FCStd")
+
+    project_doc = App.newDocument(step_base)
+    extra_doc = None
+    tmp_dir = tempfile.mkdtemp(prefix="fc_scad2step_")
+
+    try:
+        extra_doc = import_scad_or_csg(scad_path, project_doc, tmp_dir)
+        source_doc = extra_doc if extra_doc is not None else project_doc
+        source_doc.recompute()
+
+        shapes, meshes = collect_shapes_from_doc(source_doc)
+        final_parts = []
+
+        for shp in shapes:
+            part = shape_to_refined_part(shp)
+            if part is not None and not part.isNull():
+                final_parts.append(part)
+
+        for m_obj in meshes:
+            solid = mesh_to_refined_solid(m_obj, tolerance=0.05)
+            if solid is not None and not solid.isNull():
+                final_parts.append(solid)
+
+        if not final_parts:
+            App.Console.PrintError(
+                "No se pudo generar ninguna forma válida (todo resultó nulo o vacío).\n"
+            )
+            return
+
+        compound = final_parts[0] if len(final_parts) == 1 else Part.makeCompound(final_parts)
+
+        # Deja todo consolidado dentro del mismo documento de proyecto
+        if extra_doc is not None:
+            src_group = project_doc.addObject("App::DocumentObjectGroup", "Imported_SCAD")
+            for idx, part in enumerate(final_parts, start=1):
+                piece = project_doc.addObject("Part::Feature", f"Part_{idx}")
+                piece.Shape = part
+                src_group.addObject(piece)
+
+        out_obj = project_doc.addObject("Part::Feature", f"StepReady_{step_base}")
+        out_obj.Shape = compound
+        project_doc.recompute()
+
+        # Guarda el proyecto único (.FCStd) y exporta el .step
+        project_doc.saveAs(project_path)
+        Import.export([out_obj], step_path)
+
+        App.setActiveDocument(project_doc.Name)
+        App.Console.PrintMessage(
+            f"Proyecto guardado en {project_path} y STEP exportado en {step_path}\n"
+        )
+    finally:
+        if extra_doc is not None:
+            try:
+                App.closeDocument(extra_doc.Name)
+            except Exception:
+                pass
+        fit_view_safe(project_doc)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+run()
